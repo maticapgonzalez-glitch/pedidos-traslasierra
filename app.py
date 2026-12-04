@@ -235,7 +235,19 @@ def _db_url():
 
 @st.cache_resource
 def engine():
-    return create_engine(_db_url(), pool_pre_ping=True)
+    eng = create_engine(_db_url(), pool_pre_ping=True, pool_recycle=1800)
+    if eng.dialect.name == "postgresql":
+        from sqlalchemy import event
+
+        @event.listens_for(eng, "connect")
+        def _limites(dbapi_con, _registro):
+            # Si una conexión queda trabada a mitad de una operación, la base la corta sola al minuto
+            # (así no bloquea a los demás usuarios).
+            cur = dbapi_con.cursor()
+            cur.execute("SET idle_in_transaction_session_timeout = '60s'")
+            cur.close()
+            dbapi_con.commit()
+    return eng
 
 
 # Columnas agregadas en versiones posteriores (se agregan solas a bases ya existentes, sin borrar datos)
@@ -278,6 +290,7 @@ def _crear_tablas(eng):
     with eng.begin() as c:
         if pg:
             # Si dos personas abren la app a la vez, la segunda espera a que la primera termine (no se pisan)
+            c.execute(text("SET LOCAL lock_timeout = '15s'"))
             c.execute(text("SELECT pg_advisory_xact_lock(732101)"))
         for sentencia in sentencias:
             c.execute(text(sentencia))
@@ -1548,9 +1561,19 @@ def main():
     if not st.session_state.get("_base_lista"):
         try:
             preparar_base()
-        except Exception:
+        except Exception as e:
             st.error("No se pudo conectar con la base de datos. Esperá un minuto y recargá la página (F5). "
                      "Si sigue pasando, avisale al administrador.")
+            detalle = f"{type(e).__name__}: {getattr(e, 'orig', None) or e}"
+            try:
+                from sqlalchemy.engine import make_url
+                clave = make_url(_db_url()).password
+                if clave:
+                    detalle = detalle.replace(clave, "****")
+            except Exception:
+                pass
+            with st.expander("Detalle técnico (para el administrador)"):
+                st.code(detalle[:1500])
             st.stop()
         st.session_state["_base_lista"] = True
     st.markdown(CSS, unsafe_allow_html=True)
