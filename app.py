@@ -238,8 +238,18 @@ def engine():
     return create_engine(_db_url(), pool_pre_ping=True)
 
 
+# Columnas agregadas en versiones posteriores (se agregan solas a bases ya existentes, sin borrar datos)
+COLUMNAS_NUEVAS = {
+    "clientes": [("base", "TEXT"), ("razon_social", "TEXT"), ("creado_por", "INTEGER"), ("creado_en", "TEXT"),
+                 ("vendedor_id", "INTEGER")],
+    "pedidos": [("preparado_por", "INTEGER"), ("preparado_en", "TEXT"), ("vehiculo_id", "INTEGER"),
+                ("orden_ruta", "INTEGER")],
+}
+
+
 def _crear_tablas(eng):
-    pk = "SERIAL PRIMARY KEY" if eng.dialect.name == "postgresql" else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    pg = eng.dialect.name == "postgresql"
+    pk = "SERIAL PRIMARY KEY" if pg else "INTEGER PRIMARY KEY AUTOINCREMENT"
     sentencias = [
         f"""CREATE TABLE IF NOT EXISTS usuarios (
             id {pk}, usuario TEXT UNIQUE NOT NULL, nombre TEXT NOT NULL,
@@ -266,29 +276,43 @@ def _crear_tablas(eng):
             id {pk}, nombre TEXT NOT NULL, activo INTEGER NOT NULL DEFAULT 1)""",
     ]
     with eng.begin() as c:
-        for s in sentencias:
-            c.execute(text(s))
-    # Columnas agregadas en versiones posteriores (no borra datos existentes)
-    from sqlalchemy import inspect
-    nuevas = {"clientes": [("base", "TEXT"), ("razon_social", "TEXT"), ("creado_por", "INTEGER"), ("creado_en", "TEXT"),
-                           ("vendedor_id", "INTEGER")],
-              "pedidos": [("preparado_por", "INTEGER"), ("preparado_en", "TEXT"), ("vehiculo_id", "INTEGER"), ("orden_ruta", "INTEGER")]}
-    insp = inspect(eng)
-    with eng.begin() as c:
-        for tabla, cols in nuevas.items():
-            existentes = {col["name"] for col in insp.get_columns(tabla)}
+        if pg:
+            # Si dos personas abren la app a la vez, la segunda espera a que la primera termine (no se pisan)
+            c.execute(text("SELECT pg_advisory_xact_lock(732101)"))
+        for sentencia in sentencias:
+            c.execute(text(sentencia))
+        for tabla, cols in COLUMNAS_NUEVAS.items():
+            if pg:
+                existentes = set(c.execute(text(
+                    "SELECT column_name FROM information_schema.columns WHERE table_name = :t "
+                    "AND table_schema = current_schema()"), {"t": tabla}).scalars())
+            else:
+                existentes = {fila[1] for fila in c.execute(text(f"PRAGMA table_info({tabla})"))}
             for nombre, tipo in cols:
-                if nombre not in existentes:
-                    c.execute(text(f"ALTER TABLE {tabla} ADD COLUMN {nombre} {tipo}"))
-                    if (tabla, nombre) == ("clientes", "vendedor_id"):
-                        # Los clientes ya cargados quedan a nombre del vendedor que los dio de alta
-                        c.execute(text("""UPDATE clientes SET vendedor_id = creado_por WHERE creado_por IN
-                                          (SELECT id FROM usuarios WHERE roles LIKE '%vendedor%')"""))
-    # Vehículos iniciales (solo la primera vez)
-    with eng.begin() as c:
+                if nombre in existentes:
+                    continue
+                c.execute(text(f"ALTER TABLE {tabla} ADD COLUMN {'IF NOT EXISTS ' if pg else ''}{nombre} {tipo}"))
+                if (tabla, nombre) == ("clientes", "vendedor_id"):
+                    # Los clientes ya cargados quedan a nombre del vendedor que los dio de alta
+                    c.execute(text("""UPDATE clientes SET vendedor_id = creado_por WHERE creado_por IN
+                                      (SELECT id FROM usuarios WHERE roles LIKE '%vendedor%')"""))
+        # Vehículos iniciales (solo la primera vez)
         if c.execute(text("SELECT COUNT(*) FROM vehiculos")).scalar() == 0:
             for nombre in VEHICULOS_INICIALES:
                 c.execute(text("INSERT INTO vehiculos (nombre) VALUES (:n)"), {"n": nombre})
+
+
+def preparar_base():
+    """Crea o actualiza la estructura de la base. Reintenta si la base está ocupada un momento."""
+    import time
+    for intento in range(4):
+        try:
+            _crear_tablas(engine())
+            return
+        except Exception:
+            if intento == 3:
+                raise
+            time.sleep(1.5 * (intento + 1))
 
 
 def q(sql, **p) -> pd.DataFrame:
@@ -1522,7 +1546,12 @@ def main():
     # Revisa la estructura de la base en cada sesión nueva (también al apretar F5).
     # Así, después de una actualización, las tablas o columnas nuevas se crean sin reiniciar la app.
     if not st.session_state.get("_base_lista"):
-        _crear_tablas(engine())
+        try:
+            preparar_base()
+        except Exception:
+            st.error("No se pudo conectar con la base de datos. Esperá un minuto y recargá la página (F5). "
+                     "Si sigue pasando, avisale al administrador.")
+            st.stop()
         st.session_state["_base_lista"] = True
     st.markdown(CSS, unsafe_allow_html=True)
     if "usuario" not in st.session_state:
