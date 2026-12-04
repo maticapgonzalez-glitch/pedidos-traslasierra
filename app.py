@@ -119,6 +119,19 @@ h1, h2, h3 { letter-spacing: -0.01em; }
 .paso.actual { border-top-color: var(--carmin); color: var(--carmin); font-weight: 600; }
 .paso.alerta { border-top-color: var(--naranja); color: var(--naranja); font-weight: 600; }
 
+/* Pedido visto por el vendedor: semáforo */
+.pedido-v { background: var(--blanco); border: 1px solid var(--linea); border-radius: 10px;
+  padding: .8rem 1rem .9rem; margin-bottom: .6rem; }
+.luces { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .45rem; margin-top: .6rem; }
+.luz { border-radius: 8px; padding: .45rem .55rem; background: var(--escarcha); line-height: 1.2; }
+.luz span { display: block; font-size: .78rem; color: var(--acero); }
+.luz b { display: block; font-size: 1rem; }
+.luz small { display: block; font-size: .78rem; margin-top: .1rem; }
+.luz.si { background: #DFF0E5; } .luz.si b, .luz.si small { color: var(--verde); }
+.luz.medio { background: #FDE7DC; } .luz.medio b, .luz.medio small { color: var(--naranja); }
+.luz.no { background: #F8DADB; } .luz.no b { color: var(--carmin); }
+.luz.espera b { color: var(--acero); font-weight: 600; }
+
 /* Encabezado de día */
 .dia { display: flex; align-items: baseline; justify-content: space-between; gap: .5rem;
   margin: 1.3rem 0 .5rem; padding-bottom: .3rem; border-bottom: 2px solid var(--tinta); }
@@ -219,13 +232,27 @@ h1, h2, h3 { letter-spacing: -0.01em; }
 # ----------------------------------------------------------------------------
 # Base de datos
 # ----------------------------------------------------------------------------
+def en_la_nube():
+    """True si la app corre en Streamlit Community Cloud."""
+    return os.path.isdir("/mount/src") or os.getcwd().startswith("/mount/src")
+
+
 def _db_url():
     url = None
     try:
         url = st.secrets.get("DATABASE_URL")
     except Exception:
         pass
-    url = url or os.environ.get("DATABASE_URL") or "sqlite:///pedidos.db"
+    url = url or os.environ.get("DATABASE_URL")
+    if not url:
+        if en_la_nube():
+            # En la nube, un archivo local se borra en cada reinicio: no se usa nunca.
+            st.error("Falta configurar la base de datos (DATABASE_URL en los Secrets de la app). "
+                     "Hasta que se configure, la app no guarda nada para no perder datos.")
+            st.caption("Manage app → ⋮ → Settings → Secrets. Tiene que haber una línea que empiece con "
+                       'DATABASE_URL = "postgresql://...')
+            st.stop()
+        url = "sqlite:///pedidos.db"
     # Supabase da direcciones "postgresql://" o "postgres://": se usa el conector psycopg (versión 3)
     for prefijo in ("postgres://", "postgresql://"):
         if url.startswith(prefijo):
@@ -717,33 +744,78 @@ def pagina_nuevo_pedido():
             st.rerun()
 
 
+def resumen_stock(pedido_id, estado):
+    """Devuelve (clase de color, texto) del stock de un pedido, para el vendedor."""
+    if estado == "pendiente":
+        return "espera", "Esperando confirmación"
+    its = items(pedido_id)
+    marcas = set(its["stock"])
+    if marcas <= {"ok"}:
+        return "si", "Hay todo"
+    if marcas <= {"sin_stock"}:
+        return "no", "Sin stock"
+    return "medio", "Parcial"
+
+
+def fecha_hora(iso):
+    if v(iso) is None:
+        return ""
+    return f"{fecha_corta(iso)}, {iso[11:16]}"
+
+
+def semaforo(r):
+    """Tarjeta simple para el vendedor: cliente, entrega y tres estados (stock, despachado, entregado)."""
+    clase_st, texto_st = resumen_stock(r["id"], r["estado"])
+    salio = v(r.get("despachado_en"))
+    llego = v(r.get("entregado_en")) and r["estado"] == "entregado"
+    cancelado = r["estado"] == "cancelado"
+
+    def caja(titulo, clase, valor, detalle=""):
+        det = f"<small>{html.escape(detalle)}</small>" if detalle else ""
+        return f'<div class="luz {clase}"><span>{titulo}</span><b>{html.escape(valor)}</b>{det}</div>'
+
+    if cancelado:
+        luces = caja("Pedido", "no", "Cancelado")
+    else:
+        luces = (caja("Stock", clase_st, texto_st)
+                 + caja("Despachado", "si" if salio else "espera", "Sí" if salio else "Todavía no",
+                        fecha_hora(r["despachado_en"]) if salio else "")
+                 + caja("Entregado", "si" if llego else "espera", "Sí" if llego else "Todavía no",
+                        fecha_hora(r["entregado_en"]) if llego else ""))
+    st.markdown(
+        f'<div class="pedido-v"><div class="pedido-top"><span class="nro">Pedido #{r["id"]}</span>'
+        f'<span class="nro">Entrega {fecha_corta(r["fecha_entrega"])}</span></div>'
+        f'<div class="cliente">{esc(r["cliente"])}</div><div class="luces">{luces}</div></div>',
+        unsafe_allow_html=True)
+
+
 def pagina_mis_pedidos():
     yo_id = yo()["id"]
 
     falt = pedidos("p.vendedor_id = :v AND p.estado = 'faltantes'", v=yo_id)
     if not falt.empty:
         seccion("Necesitan tu respuesta", len(falt))
-        st.caption("Preparación avisó que falta stock. Hablá con el cliente y elegí qué hacer.")
+        st.caption("Falta stock de algún producto. Hablá con el cliente y elegí qué hacer.")
         for _, r in falt.iterrows():
-            with st.container(border=True):
-                cabecera(r, mostrar_vendedor=False)
-                tabla_items(items(r["id"]))
-                c1, c2 = st.columns(2)
-                if c1.button("Seguir con lo que hay", key=f"seguir_{r['id']}", type="primary"):
-                    ex("UPDATE pedidos SET estado = 'confirmado' WHERE id = :i", i=int(r["id"]))
-                    log(r["id"], "Vendedor aceptó seguir con lo disponible")
-                    st.rerun()
-                if c2.button("Cancelar pedido", key=f"canc_f_{r['id']}"):
-                    ex("UPDATE pedidos SET estado = 'cancelado' WHERE id = :i", i=int(r["id"]))
-                    log(r["id"], "Vendedor canceló el pedido por faltantes")
-                    st.rerun()
+            semaforo(r)
+            tabla_items(items(r["id"]))
+            c1, c2 = st.columns(2)
+            if c1.button("Seguir con lo que hay", key=f"seguir_{r['id']}", type="primary", width="stretch"):
+                ex("UPDATE pedidos SET estado = 'confirmado' WHERE id = :i", i=int(r["id"]))
+                log(r["id"], "Vendedor aceptó seguir con lo disponible")
+                st.rerun()
+            if c2.button("Cancelar pedido", key=f"canc_f_{r['id']}", width="stretch"):
+                ex("UPDATE pedidos SET estado = 'cancelado' WHERE id = :i", i=int(r["id"]))
+                log(r["id"], "Vendedor canceló el pedido por faltantes")
+                st.rerun()
 
-    curso = pedidos("p.vendedor_id = :v AND p.estado IN ('pendiente','confirmado','preparado','despachado')", v=yo_id)
+    curso = pedidos("p.vendedor_id = :v AND p.estado IN ('pendiente','confirmado','preparado','despachado')",
+                    v=yo_id)
     seccion("En curso", len(curso))
     if curso.empty:
         vacio("No tenés pedidos en curso. Cargá uno desde Nuevo pedido.")
     for _, r in curso.iterrows():
-        cabecera(r, mostrar_vendedor=False)
+        semaforo(r)
         with st.expander("Ver productos"):
             tabla_items(items(r["id"]), con_stock=r["estado"] != "pendiente")
             if r["estado"] == "pendiente":
@@ -752,17 +824,14 @@ def pagina_mis_pedidos():
                     log(r["id"], "Vendedor canceló el pedido")
                     st.rerun()
 
-    seccion("Cerrados en los últimos 30 días")
     desde = (date.today() - timedelta(days=30)).isoformat()
     cerr = pedidos("p.vendedor_id = :v AND p.estado IN ('entregado','cancelado') AND p.fecha_entrega >= :d",
                    orden="p.id DESC", v=yo_id, d=desde)
+    seccion("Entregados en los últimos 30 días", len(cerr))
     if cerr.empty:
-        st.caption("Todavía no hay pedidos cerrados.")
-    else:
-        st.dataframe(pd.DataFrame({
-            "Nº": cerr["id"], "Cliente": cerr["cliente"], "Entrega": cerr["fecha_entrega"].map(fmt_fecha),
-            "Estado": cerr["estado"].map(ESTADOS), "Entregado": cerr["entregado_en"].map(fmt_fecha),
-        }), hide_index=True, width="stretch")
+        st.caption("Todavía no hay pedidos entregados.")
+    for _, r in cerr.iterrows():
+        semaforo(r)
 
 
 # ----------------------------------------------------------------------------
@@ -1605,6 +1674,8 @@ def main():
                     ("clientes", "Clientes", pagina_clientes, 0), ("productos", "Productos", pagina_productos, 0)]
 
     funciones = ", ".join(ROLES.get(r, r) for r in u["roles"])
+    if es_admin:
+        funciones += " · base online" if engine().dialect.name == "postgresql" else " · base local de esta PC"
     barra("Pedidos mayoristas", u["nombre"], funciones)
 
     claves = [p[0] for p in paginas]
