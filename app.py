@@ -349,8 +349,10 @@ def preparar_base():
         try:
             _crear_tablas(engine())
             return
-        except Exception:
-            if intento == 3:
+        except Exception as e:
+            texto = str(e).lower()
+            # Con contraseña incorrecta no se reintenta: cada intento fallido acerca un bloqueo de Supabase
+            if intento == 3 or "authentication" in texto or "password" in texto or "circuitbreaker" in texto:
                 raise
             time.sleep(1.5 * (intento + 1))
 
@@ -1641,6 +1643,10 @@ def main():
                     detalle = detalle.replace(clave, "****")
             except Exception:
                 pass
+            txt = detalle.lower()
+            if "authentication" in txt or "password" in txt or "circuitbreaker" in txt:
+                st.warning("La contraseña de la base de datos (en los Secrets) es incorrecta. "
+                           "Corregila y esperá unos minutos antes de volver a entrar.")
             with st.expander("Detalle técnico (para el administrador)"):
                 st.code(detalle[:1500])
             st.stop()
