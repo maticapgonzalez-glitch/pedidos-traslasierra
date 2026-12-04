@@ -226,8 +226,10 @@ def _db_url():
     except Exception:
         pass
     url = url or os.environ.get("DATABASE_URL") or "sqlite:///pedidos.db"
-    if url.startswith("postgres://"):
-        url = url.replace("postgres://", "postgresql://", 1)
+    # Supabase da direcciones "postgresql://" o "postgres://": se usa el conector psycopg (versión 3)
+    for prefijo in ("postgres://", "postgresql://"):
+        if url.startswith(prefijo):
+            url = "postgresql+psycopg://" + url[len(prefijo):]
     return url
 
 
@@ -268,7 +270,8 @@ def _crear_tablas(eng):
             c.execute(text(s))
     # Columnas agregadas en versiones posteriores (no borra datos existentes)
     from sqlalchemy import inspect
-    nuevas = {"clientes": [("base", "TEXT"), ("razon_social", "TEXT"), ("creado_por", "INTEGER"), ("creado_en", "TEXT")],
+    nuevas = {"clientes": [("base", "TEXT"), ("razon_social", "TEXT"), ("creado_por", "INTEGER"), ("creado_en", "TEXT"),
+                           ("vendedor_id", "INTEGER")],
               "pedidos": [("preparado_por", "INTEGER"), ("preparado_en", "TEXT"), ("vehiculo_id", "INTEGER"), ("orden_ruta", "INTEGER")]}
     insp = inspect(eng)
     with eng.begin() as c:
@@ -277,6 +280,10 @@ def _crear_tablas(eng):
             for nombre, tipo in cols:
                 if nombre not in existentes:
                     c.execute(text(f"ALTER TABLE {tabla} ADD COLUMN {nombre} {tipo}"))
+                    if (tabla, nombre) == ("clientes", "vendedor_id"):
+                        # Los clientes ya cargados quedan a nombre del vendedor que los dio de alta
+                        c.execute(text("""UPDATE clientes SET vendedor_id = creado_por WHERE creado_por IN
+                                          (SELECT id FROM usuarios WHERE roles LIKE '%vendedor%')"""))
     # Vehículos iniciales (solo la primera vez)
     with eng.begin() as c:
         if c.execute(text("SELECT COUNT(*) FROM vehiculos")).scalar() == 0:
@@ -325,6 +332,14 @@ def log(pedido_id, accion):
 # ----------------------------------------------------------------------------
 # Usuarios y acceso
 # ----------------------------------------------------------------------------
+def codigo_alta():
+    """Código para crear el primer administrador (se define en los Secrets de la nube). Vacío = no se pide."""
+    try:
+        return str(st.secrets.get("CODIGO_ALTA", "") or "")
+    except Exception:
+        return os.environ.get("CODIGO_ALTA", "")
+
+
 def hash_clave(clave, sal=None):
     sal = sal or secrets.token_hex(16)
     h = hashlib.pbkdf2_hmac("sha256", clave.encode(), bytes.fromhex(sal), 200_000).hex()
@@ -338,6 +353,10 @@ def clave_ok(clave, guardada):
 
 def yo():
     return st.session_state["usuario"]
+
+
+def es_admin():
+    return "admin" in yo()["roles"]
 
 
 def tiene(rol):
@@ -357,8 +376,12 @@ def pantalla_acceso():
             nombre = st.text_input("Nombre y apellido")
             c1 = st.text_input("Contraseña", type="password")
             c2 = st.text_input("Repetir contraseña", type="password")
+            cod = st.text_input("Código de alta", type="password",
+                                help="Está en la configuración (Secrets) de la app.") if codigo_alta() else ""
             if st.form_submit_button("Crear administrador", type="primary"):
-                if not usuario or not nombre or len(c1) < 6:
+                if codigo_alta() and not secrets.compare_digest(cod, codigo_alta()):
+                    st.error("El código de alta no es correcto.")
+                elif not usuario or not nombre or len(c1) < 6:
                     st.error("Completá todo. La contraseña debe tener al menos 6 caracteres.")
                 elif c1 != c2:
                     st.error("Las contraseñas no coinciden.")
@@ -558,13 +581,19 @@ def form_alta_cliente(prefijo):
         if faltan:
             st.error("No se guardó. Falta: " + ", ".join(faltan) + ".")
             return None
-        if not q("SELECT id FROM clientes WHERE LOWER(nombre) = :n", n=nombre.strip().lower()).empty:
-            st.error("Ya existe un cliente con ese nombre. Buscalo en la lista.")
+        existe = q("SELECT id, vendedor_id FROM clientes WHERE LOWER(nombre) = :n", n=nombre.strip().lower())
+        if not existe.empty:
+            dueno = v(existe["vendedor_id"].iloc[0])
+            if es_admin() or (dueno is not None and int(dueno) == yo()["id"]):
+                st.error("Ya existe un cliente con ese nombre. Buscalo en la lista.")
+            else:
+                st.error("Ese cliente ya está cargado en el sistema. Pedile al administrador que te lo asigne.")
             return None
-        nid = ins("""INSERT INTO clientes (nombre, razon_social, base, telefono, direccion, localidad, creado_por, creado_en)
-                     VALUES (:n, :rs, :b, :t, :d, :l, :u, :f)""",
+        dueno = yo()["id"] if "vendedor" in yo()["roles"] else None
+        nid = ins("""INSERT INTO clientes (nombre, razon_social, base, telefono, direccion, localidad, creado_por, creado_en,
+                     vendedor_id) VALUES (:n, :rs, :b, :t, :d, :l, :u, :f, :ve)""",
                   n=nombre.strip(), rs=(razon.strip() if base == "DB3" else None), b=base, t=tel.strip(),
-                  d=dire.strip(), l=loc.strip(), u=yo()["id"], f=ahora())
+                  d=dire.strip(), l=loc.strip(), u=yo()["id"], f=ahora(), ve=dueno)
         st.session_state[f"_{prefijo}_n"] = k + 1  # deja el formulario en blanco
         return nid
     return None
@@ -573,7 +602,13 @@ def form_alta_cliente(prefijo):
 def pagina_nuevo_pedido():
     carrito = st.session_state.setdefault("carrito", [])
 
-    clientes = q("SELECT id, nombre, localidad, base FROM clientes WHERE activo = 1 ORDER BY nombre")
+    if es_admin():
+        clientes = q("SELECT id, nombre, localidad, base FROM clientes WHERE activo = 1 ORDER BY nombre")
+    else:
+        clientes = q("SELECT id, nombre, localidad, base FROM clientes WHERE activo = 1 AND vendedor_id = :v "
+                     "ORDER BY nombre", v=yo()["id"])
+        if clientes.empty:
+            st.info("Todavía no tenés clientes. Dalos de alta acá abajo o pedile al administrador que te los asigne.")
     productos = q("SELECT id, codigo, nombre FROM productos WHERE activo = 1 ORDER BY nombre")
 
     op_cli = {int(r.id): r.nombre + (f" — {r.localidad}" if v(r.localidad) else "") + (f"  ({r.base})" if v(r.base) else "")
@@ -1276,18 +1311,36 @@ def importar_excel(tabla, campos_req, campos_opc):
 
 def pagina_clientes():
     df = q("SELECT * FROM clientes ORDER BY nombre")
-    buscar = st.text_input("Buscar", placeholder="nombre o localidad")
+    vend = q("SELECT id, nombre FROM usuarios WHERE roles LIKE '%vendedor%' ORDER BY nombre")
+    nom_vend = {int(x.id): x.nombre for x in vend.itertuples()}
+    id_vend = {n: i for i, n in nom_vend.items()}
+    SIN = "Sin asignar"
+    df["vendedor"] = df["vendedor_id"].map(lambda x: nom_vend.get(int(x), SIN) if v(x) is not None else SIN)
+
+    c1, c2 = st.columns(2)
+    buscar = c1.text_input("Buscar", placeholder="nombre o localidad")
+    filtro_v = c2.selectbox("Vendedor", ["Todos", SIN] + list(nom_vend.values()))
     vista = df
     if buscar:
         b = buscar.lower()
-        vista = df[df["nombre"].str.lower().str.contains(b, na=False) | df["localidad"].fillna("").str.lower().str.contains(b)]
-    st.caption("Podés corregir los datos directamente en la tabla. «Ubicación» es un link de Google Maps (opcional). "
-               "Destildá «Activo» para que no aparezca al cargar pedidos.")
+        vista = vista[vista["nombre"].str.lower().str.contains(b, na=False)
+                      | vista["localidad"].fillna("").str.lower().str.contains(b)]
+    if filtro_v != "Todos":
+        vista = vista[vista["vendedor"] == filtro_v]
+    sin_asignar = int((df["vendedor"] == SIN).sum())
+    if sin_asignar:
+        st.warning(f"Hay {sin_asignar} clientes sin vendedor: ningún vendedor los ve al cargar pedidos. "
+                   "Asignalos en la columna «Vendedor».")
+    st.caption("Cada vendedor ve solo sus clientes. Podés corregir los datos directamente en la tabla. "
+               "«Ubicación» es un link de Google Maps (opcional). Destildá «Activo» para que no aparezca al cargar pedidos.")
     ed = st.data_editor(
-        vista[["id", "nombre", "base", "razon_social", "telefono", "direccion", "localidad", "ubicacion", "activo"]]
-        .assign(activo=vista["activo"].astype(bool)),
+        vista[["id", "nombre", "vendedor", "base", "razon_social", "telefono", "direccion", "localidad", "ubicacion",
+               "activo"]].assign(activo=vista["activo"].astype(bool)),
         hide_index=True, width="stretch", disabled=["id"], key="ed_clientes",
-        column_config={"id": None, "nombre": "Nombre", "base": st.column_config.SelectboxColumn("Base", options=BASES),
+        column_config={"id": None, "nombre": "Nombre",
+                       "vendedor": st.column_config.SelectboxColumn("Vendedor", options=[SIN] + list(nom_vend.values()),
+                                                                    required=True),
+                       "base": st.column_config.SelectboxColumn("Base", options=BASES),
                        "razon_social": "Razón social", "telefono": "Contacto", "direccion": "Dirección",
                        "localidad": "Localidad", "ubicacion": st.column_config.LinkColumn("Ubicación"),
                        "activo": "Activo"})
@@ -1296,11 +1349,22 @@ def pagina_clientes():
             if not v(r["nombre"]):
                 continue
             ex("""UPDATE clientes SET nombre = :n, base = :b, razon_social = :rs, direccion = :d, localidad = :l,
-                  telefono = :t, ubicacion = :u, activo = :a WHERE id = :i""",
+                  telefono = :t, ubicacion = :u, activo = :a, vendedor_id = :ve WHERE id = :i""",
                n=v(r["nombre"]), b=v(r["base"]), rs=v(r["razon_social"]), d=v(r["direccion"]), l=v(r["localidad"]),
-               t=v(r["telefono"]), u=v(r["ubicacion"]), a=int(bool(r["activo"])), i=int(r["id"]))
-        st.success("Guardado.")
+               t=v(r["telefono"]), u=v(r["ubicacion"]), a=int(bool(r["activo"])),
+               ve=id_vend.get(r["vendedor"]), i=int(r["id"]))
+        st.session_state["aviso"] = "Clientes guardados."
         st.rerun()
+
+    if nom_vend and not vista.empty:
+        with st.expander(f"Asignar los {len(vista)} clientes de la tabla a un vendedor"):
+            st.caption("Usá la búsqueda o el filtro de arriba para dejar en la tabla solo los clientes que querés asignar.")
+            a_quien = st.selectbox("Vendedor", list(nom_vend), format_func=nom_vend.get, key="asig_vend")
+            if st.button("Asignar", key="asig_ok"):
+                ids = ",".join(str(int(x)) for x in vista["id"])
+                ex(f"UPDATE clientes SET vendedor_id = :ve WHERE id IN ({ids})", ve=a_quien)
+                st.session_state["aviso"] = f"{len(vista)} clientes asignados a {nom_vend[a_quien]}."
+                st.rerun()
 
     with st.expander("Dar de alta un cliente"):
         if form_alta_cliente("adm"):
