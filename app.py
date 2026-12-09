@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 from sqlalchemy import create_engine, text
 
 TZ = ZoneInfo("America/Argentina/Buenos_Aires")
@@ -131,6 +132,10 @@ h1, h2, h3 { letter-spacing: -0.01em; }
 .luz.medio { background: #FDE7DC; } .luz.medio b, .luz.medio small { color: var(--naranja); }
 .luz.no { background: #F8DADB; } .luz.no b { color: var(--carmin); }
 .luz.espera b { color: var(--acero); font-weight: 600; }
+.kgenv { margin-top: .55rem; font-size: .95rem; color: var(--tinta); }
+.items .kprep { color: #0F766E !important; font-weight: 600; }
+.items li.total { border-top: 2px solid var(--tinta); }
+.items li.total .prod { font-weight: 700; }
 
 /* Encabezado de día */
 .dia { display: flex; align-items: baseline; justify-content: space-between; gap: .5rem;
@@ -262,7 +267,9 @@ def _db_url():
 
 @st.cache_resource
 def engine():
-    eng = create_engine(_db_url(), pool_pre_ping=True, pool_recycle=1800)
+    # Sin "pre_ping": ahorra un viaje a la base en cada consulta. Las conexiones se renuevan cada 4 minutos
+    # y, si alguna se cortó, la consulta se reintenta sola (ver _con_reintento).
+    eng = create_engine(_db_url(), pool_recycle=240, pool_size=5, max_overflow=10)
     if eng.dialect.name == "postgresql":
         from sqlalchemy import event
 
@@ -282,7 +289,8 @@ COLUMNAS_NUEVAS = {
     "clientes": [("base", "TEXT"), ("razon_social", "TEXT"), ("creado_por", "INTEGER"), ("creado_en", "TEXT"),
                  ("vendedor_id", "INTEGER")],
     "pedidos": [("preparado_por", "INTEGER"), ("preparado_en", "TEXT"), ("vehiculo_id", "INTEGER"),
-                ("orden_ruta", "INTEGER")],
+                ("orden_ruta", "INTEGER"), ("modalidad", "TEXT"), ("horario", "TEXT")],
+    "pedido_items": [("kilos_preparados", "REAL")],
 }
 
 
@@ -357,19 +365,47 @@ def preparar_base():
             time.sleep(1.5 * (intento + 1))
 
 
+def _con_reintento(funcion):
+    """Si la conexión se había cortado (pasa en la nube tras un rato sin uso), reintenta una vez."""
+    from sqlalchemy.exc import DBAPIError, PendingRollbackError
+    try:
+        return funcion()
+    except PendingRollbackError:
+        return funcion()
+    except DBAPIError as e:
+        if getattr(e, "connection_invalidated", False):
+            return funcion()
+        raise
+
+
+# Productos de cada pedido, guardados durante una misma carga de pantalla (evita una consulta por pedido)
+_ITEMS = {}
+
+
 def q(sql, **p) -> pd.DataFrame:
-    with engine().connect() as c:
-        return pd.read_sql(text(sql), c, params=p)
+    def _f():
+        with engine().connect() as c:
+            res = c.execute(text(sql), p)
+            return pd.DataFrame(res.fetchall(), columns=list(res.keys()))
+    return _con_reintento(_f)
 
 
 def ex(sql, **p):
-    with engine().begin() as c:
-        c.execute(text(sql), p)
+    _ITEMS.clear()
+
+    def _f():
+        with engine().begin() as c:
+            c.execute(text(sql), p)
+    return _con_reintento(_f)
 
 
 def ins(sql, **p) -> int:
-    with engine().begin() as c:
-        return c.execute(text(sql + " RETURNING id"), p).scalar()
+    _ITEMS.clear()
+
+    def _f():
+        with engine().begin() as c:
+            return c.execute(text(sql + " RETURNING id"), p).scalar()
+    return _con_reintento(_f)
 
 
 def v(x):
@@ -484,6 +520,13 @@ def fmt_cant(cant, unidad):
     return f"{int(round(cant))} u."
 
 
+def fmt_kg(x):
+    """Kilos con dos decimales, como la balanza: 19,75 kg."""
+    if v(x) is None:
+        return "—"
+    return f"{x:,.2f} kg".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
 def fmt_fecha(iso):
     if v(iso) is None:
         return "—"
@@ -504,14 +547,44 @@ LEFT JOIN vehiculos ve ON ve.id = p.vehiculo_id
 """
 
 
+ITEMS_SQL = """SELECT i.*, pr.nombre AS producto, pr.codigo FROM pedido_items i
+               JOIN productos pr ON pr.id = i.producto_id"""
+
+
 def pedidos(where="1=1", orden="p.fecha_entrega, p.id", **p):
-    return q(f"{PEDIDOS_SQL} WHERE {where} ORDER BY {orden}", **p)
+    df = q(f"{PEDIDOS_SQL} WHERE {where} ORDER BY {orden}", **p)
+    # Trae de una sola vez los productos de todos estos pedidos
+    faltan = [int(x) for x in df["id"] if int(x) not in _ITEMS]
+    if faltan:
+        todos = q(f"{ITEMS_SQL} WHERE i.pedido_id IN ({','.join(map(str, faltan))}) ORDER BY i.id")
+        for pid in faltan:
+            _ITEMS[pid] = todos[todos["pedido_id"] == pid].reset_index(drop=True)
+    return df
 
 
 def items(pedido_id):
-    return q("""SELECT i.*, pr.nombre AS producto, pr.codigo FROM pedido_items i
-                JOIN productos pr ON pr.id = i.producto_id WHERE i.pedido_id = :p ORDER BY i.id""",
-             p=int(pedido_id))
+    pid = int(pedido_id)
+    if pid not in _ITEMS:
+        _ITEMS[pid] = q(f"{ITEMS_SQL} WHERE i.pedido_id = :p ORDER BY i.id", p=pid)
+    return _ITEMS[pid]
+
+
+def es_retiro(r):
+    return v(r.get("modalidad")) == "retiro"
+
+
+def texto_entrega(r, corto=False):
+    """ej.: 'Envío lun 7 dic, 10 a 12 hs' o 'Retira el cliente mar 8 dic, 16 hs'."""
+    tipo = "Retira" if es_retiro(r) else "Envío"
+    if not corto and es_retiro(r):
+        tipo = "Retira el cliente"
+    hora = f", {r['horario']}" if v(r.get("horario")) else ""
+    return f"{tipo} {fecha_corta(r['fecha_entrega'])}{hora}"
+
+
+def kilos_preparados(df_items):
+    k = df_items["kilos_preparados"].dropna()
+    return float(k.sum()) if not k.empty else None
 
 
 def tabla_items(df, con_stock=True):
@@ -524,9 +597,15 @@ def tabla_items(df, con_stock=True):
             if r["stock"] == "parcial":
                 texto += f": {fmt_cant(r['cantidad_disponible'], r['unidad'])}"
             estado = chip(r["stock"], texto)
-        filas.append(f'<li><span class="prod">{esc(r["producto"])}{nota}</span>'
+        prep = ""
+        if v(r.get("kilos_preparados")) is not None:
+            prep = f'<small class="kprep">Preparado: {fmt_kg(r["kilos_preparados"])}</small>'
+        filas.append(f'<li><span class="prod">{esc(r["producto"])}{nota}{prep}</span>'
                      f'<span class="cant">{fmt_cant(r["cantidad"], r["unidad"])}</span>{estado}</li>')
-    st.markdown(f'<ul class="items">{"".join(filas)}</ul>', unsafe_allow_html=True)
+    total = kilos_preparados(df) if "kilos_preparados" in df else None
+    pie = (f'<li class="total"><span class="prod">Total preparado</span>'
+           f'<span class="cant">{fmt_kg(total)}</span></li>') if total else ""
+    st.markdown(f'<ul class="items">{"".join(filas)}{pie}</ul>', unsafe_allow_html=True)
 
 
 def link_mapa(r):
@@ -539,7 +618,7 @@ def link_mapa(r):
 
 
 def cabecera(r, mostrar_vendedor=True):
-    meta = [f"<span>Entrega <b>{fecha_corta(r['fecha_entrega'])}</b></span>"]
+    meta = [f"<span><b>{html.escape(texto_entrega(r))}</b></span>"]
     if v(r.get("base")):
         meta.append(f"<span><b>{esc(r['base'])}</b>" + (f", {esc(r['razon_social'])}" if v(r.get("razon_social")) else "")
                     + "</span>")
@@ -691,8 +770,14 @@ def pagina_nuevo_pedido():
             st.session_state["aviso"] = "Cliente guardado y elegido para este pedido."
             st.rerun()
 
-    fecha_entrega = st.date_input("Fecha de entrega", value=date.today() + timedelta(days=1),
-                                  min_value=date.today(), format="DD/MM/YYYY")
+    modalidad = st.segmented_control("¿Cómo se entrega?", ["envio", "retiro"], key="np_modalidad",
+                                     format_func={"envio": "Lo enviamos", "retiro": "Retira el cliente"}.get)
+    c1, c2 = st.columns(2)
+    fecha_entrega = c1.date_input("Fecha de retiro" if modalidad == "retiro" else "Fecha de entrega",
+                                  value=date.today() + timedelta(days=1), min_value=date.today(),
+                                  format="DD/MM/YYYY")
+    horario = c2.text_input("Horario aproximado" + ("" if modalidad == "retiro" else " (opcional)"),
+                            key="np_horario", placeholder="ej.: 10 a 12 hs")
 
     seccion("Productos")
     if productos.empty:
@@ -728,19 +813,24 @@ def pagina_nuevo_pedido():
     if st.button("Enviar pedido", type="primary", width="stretch"):
         if cliente_id is None:
             st.error("Elegí el cliente.")
+        elif modalidad is None:
+            st.error("Elegí si lo enviamos o lo retira el cliente.")
+        elif modalidad == "retiro" and not horario.strip():
+            st.error("Poné el horario aproximado en que retira el cliente.")
         elif not carrito:
             st.error("Agregá al menos un producto.")
         else:
-            pid = ins("""INSERT INTO pedidos (cliente_id, vendedor_id, fecha_carga, fecha_entrega, observaciones, estado)
-                         VALUES (:c, :v, :fc, :fe, :o, 'pendiente')""",
-                      c=cliente_id, v=yo()["id"], fc=ahora(), fe=fecha_entrega.isoformat(), o=obs.strip())
+            pid = ins("""INSERT INTO pedidos (cliente_id, vendedor_id, fecha_carga, fecha_entrega, observaciones, estado,
+                         modalidad, horario) VALUES (:c, :v, :fc, :fe, :o, 'pendiente', :m, :h)""",
+                      c=cliente_id, v=yo()["id"], fc=ahora(), fe=fecha_entrega.isoformat(), o=obs.strip(),
+                      m=modalidad, h=horario.strip() or None)
             for it in carrito:
                 ex("""INSERT INTO pedido_items (pedido_id, producto_id, cantidad, unidad, nota)
                       VALUES (:p, :pr, :c, :u, :n)""",
                    p=pid, pr=it["producto_id"], c=it["cantidad"], u=it["unidad"], n=it["nota"])
             log(pid, "Pedido cargado")
             st.session_state["carrito"] = []
-            for k in ("np_cliente", "np_obs"):
+            for k in ("np_cliente", "np_obs", "np_modalidad", "np_horario"):
                 st.session_state.pop(k, None)
             st.session_state["aviso"] = f"✅ Pedido Nº {pid} enviado a preparación."
             st.rerun()
@@ -768,6 +858,7 @@ def fecha_hora(iso):
 def semaforo(r):
     """Tarjeta simple para el vendedor: cliente, entrega y tres estados (stock, despachado, entregado)."""
     clase_st, texto_st = resumen_stock(r["id"], r["estado"])
+    kg = kilos_preparados(items(r["id"])) if v(r.get("despachado_en")) else None
     salio = v(r.get("despachado_en"))
     llego = v(r.get("entregado_en")) and r["estado"] == "entregado"
     cancelado = r["estado"] == "cancelado"
@@ -780,15 +871,76 @@ def semaforo(r):
         luces = caja("Pedido", "no", "Cancelado")
     else:
         luces = (caja("Stock", clase_st, texto_st)
-                 + caja("Despachado", "si" if salio else "espera", "Sí" if salio else "Todavía no",
-                        fecha_hora(r["despachado_en"]) if salio else "")
+                 + caja("Retiró" if es_retiro(r) else "Despachado", "si" if salio else "espera",
+                        ("Sí" if salio else "Todavía no"),
+                        (fecha_hora(r["despachado_en"]) + (f", {fmt_kg(kg)}" if kg else "")) if salio else "")
                  + caja("Entregado", "si" if llego else "espera", "Sí" if llego else "Todavía no",
                         fecha_hora(r["entregado_en"]) if llego else ""))
     st.markdown(
         f'<div class="pedido-v"><div class="pedido-top"><span class="nro">Pedido #{r["id"]}</span>'
-        f'<span class="nro">Entrega {fecha_corta(r["fecha_entrega"])}</span></div>'
-        f'<div class="cliente">{esc(r["cliente"])}</div><div class="luces">{luces}</div></div>',
+        f'<span class="nro">{html.escape(texto_entrega(r, corto=True))}</span></div>'
+        f'<div class="cliente">{esc(r["cliente"])}</div><div class="luces">{luces}</div>'
+        + (f'<div class="kgenv">{"Retiró" if es_retiro(r) else "Se enviaron"} <b>{fmt_kg(kg)}</b></div>' if kg else "")
+        + '</div>',
         unsafe_allow_html=True)
+
+
+# ----------------------------------------------------------------------------
+# Avisos de pedidos nuevos (mientras la app está abierta)
+# ----------------------------------------------------------------------------
+SONIDO_AVISO = """
+<script>
+try {
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  const tono = (frec, inicio, dur) => {
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = "sine"; o.frequency.value = frec;
+    g.gain.setValueAtTime(0.0001, ctx.currentTime + inicio);
+    g.gain.exponentialRampToValueAtTime(0.35, ctx.currentTime + inicio + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + inicio + dur);
+    o.connect(g); g.connect(ctx.destination);
+    o.start(ctx.currentTime + inicio); o.stop(ctx.currentTime + inicio + dur + 0.05);
+  };
+  tono(880, 0, 0.25); tono(1175, 0.3, 0.35);
+} catch (e) {}
+try { window.parent.document.title = "🔔 Pedido nuevo — Traslasierra"; } catch (e) {}
+</script>
+"""
+
+
+def vigilar_pedidos_nuevos():
+    """Para preparación: cada 20 segundos revisa si entraron pedidos nuevos y avisa con sonido y cartel."""
+
+    @st.fragment(run_every="20s")
+    def _vigilar():
+        df = q("""SELECT p.id, c.nombre AS cliente, p.fecha_entrega FROM pedidos p
+                  JOIN clientes c ON c.id = p.cliente_id WHERE p.estado = 'pendiente' ORDER BY p.id""")
+        actuales = {int(x) for x in df["id"]}
+        vistos = st.session_state.get("_pedidos_vistos")
+        if vistos is None:  # primera vez en esta sesión: lo que ya está no se avisa
+            st.session_state["_pedidos_vistos"] = actuales
+            return
+        nuevos = df[~df["id"].isin(vistos)]
+        st.session_state["_pedidos_vistos"] = vistos | actuales
+        if not nuevos.empty:
+            st.session_state["_avisos_nuevos"] = [
+                f"Llegó un pedido nuevo: #{r.id} {r.cliente}, entrega {fecha_corta(r.fecha_entrega)}"
+                for r in nuevos.itertuples()]
+            st.rerun(scope="app")  # actualiza la pantalla y los contadores
+
+    _vigilar()
+
+
+def mostrar_avisos_nuevos():
+    avisos = st.session_state.pop("_avisos_nuevos", None)
+    if not avisos:
+        return
+    for texto in avisos:
+        st.toast(texto, icon="📦", duration="long")
+    n = len(avisos)
+    st.info(f"🔔 {'Llegó un pedido nuevo' if n == 1 else f'Llegaron {n} pedidos nuevos'}. "
+            "Lo vas a encontrar en Preparación, para confirmar el stock.")
+    components.html(SONIDO_AVISO, height=0)
 
 
 def pagina_mis_pedidos():
@@ -925,14 +1077,33 @@ def confirmar_stock(r):
 
 
 def confirmar_preparacion(r):
-    with st.expander("Ver productos"):
-        tabla_items(items(r["id"]))
-    if st.button("Confirmar preparación", type="primary", key=f"prep_{r['id']}", width="stretch"):
-        ex("""UPDATE pedidos SET estado = 'preparado', preparado_por = :u, preparado_en = :f
-              WHERE id = :i AND estado = 'confirmado'""", u=yo()["id"], f=ahora(), i=int(r["id"]))
-        log(r["id"], "Pedido preparado")
-        st.session_state["aviso"] = f"Pedido #{r['id']} preparado. Ya le aparece a despacho."
-        st.rerun()
+    its = items(r["id"])
+    with st.expander("Cargar kilos y confirmar preparación", expanded=False):
+        st.caption("Pesá cada producto y anotá los kilos reales, también de lo que se pidió por unidad. "
+                   "Son los que va a ver despacho para el remito.")
+        kilos = {}
+        for _, it in its.iterrows():
+            if it["stock"] == "sin_stock":
+                st.markdown(f"~~{it['producto']}~~ — sin stock, no va.")
+                continue
+            pedido = fmt_cant(it["cantidad_disponible"] if it["stock"] == "parcial" else it["cantidad"], it["unidad"])
+            nota = f" ({it['nota']})" if v(it["nota"]) else ""
+            kilos[int(it["id"])] = st.number_input(
+                f"{it['producto']}{nota} (pidieron {pedido})", min_value=0.0, step=0.1,
+                format="%.2f", value=None, placeholder="0,00", key=f"kg_{it['id']}")
+        if st.button("Confirmar preparación", type="primary", key=f"prep_{r['id']}", width="stretch"):
+            if any(not k for k in kilos.values()):
+                st.error("Falta cargar los kilos de algún producto.")
+                return
+            for iid, k in kilos.items():
+                ex("UPDATE pedido_items SET kilos_preparados = :k WHERE id = :i", k=float(k), i=iid)
+            ex("""UPDATE pedidos SET estado = 'preparado', preparado_por = :u, preparado_en = :f
+                  WHERE id = :i AND estado = 'confirmado'""", u=yo()["id"], f=ahora(), i=int(r["id"]))
+            total = sum(kilos.values())
+            log(r["id"], f"Pedido preparado ({fmt_kg(total)})")
+            st.session_state["aviso"] = (f"Pedido #{r['id']} preparado ({fmt_kg(total)}). "
+                                         "Ya le aparece a despacho.")
+            st.rerun()
 
 
 def tarjeta_preparacion(r):
@@ -1088,7 +1259,7 @@ def pagina_despacho():
         tablero(df)
         st.caption("Pedidos con entrega entre la semana pasada y la que viene. Borde rojo: atrasado.")
         return
-    st.caption("Marcá cuando el pedido sale. El remito se sigue haciendo en Infoki.")
+    st.caption("Hacé el remito en Infoki con los kilos que cargó preparación y marcá cuando el pedido sale.")
     choferes = q("SELECT id, nombre FROM usuarios WHERE activo = 1 AND roles LIKE '%chofer%' ORDER BY nombre")
     op_ch = {int(r.id): r.nombre for r in choferes.itertuples()}
     vehiculos = q("SELECT id, nombre FROM vehiculos WHERE activo = 1 ORDER BY nombre")
@@ -1105,8 +1276,17 @@ def pagina_despacho():
     def tarjeta_despacho(r):
         with st.container():
             cabecera(r)
-            with st.expander("Ver productos"):
-                tabla_items(items(r["id"]))
+            tabla_items(items(r["id"]), con_stock=False)
+            if es_retiro(r):
+                if st.button("Retiró el cliente", key=f"ret_{r['id']}", type="primary", width="stretch"):
+                    ahora_ = ahora()
+                    ex("""UPDATE pedidos SET estado = 'entregado', despacho_id = :u, despachado_en = :f,
+                          entregado_en = :f WHERE id = :i AND estado = 'preparado'""",
+                       u=yo()["id"], f=ahora_, i=int(r["id"]))
+                    log(r["id"], "Retirado por el cliente")
+                    st.session_state["aviso"] = f"Pedido #{r['id']}: retirado por el cliente."
+                    st.rerun()
+                return
             # Propone el último chofer y vehículo usados, para no elegirlos de nuevo en cada pedido
             ult_ch, ult_ve = st.session_state.get("_ult_ch"), st.session_state.get("_ult_ve")
             c1, c2 = st.columns(2)
@@ -1140,7 +1320,9 @@ def pagina_despacho():
     if not sal.empty:
         seccion("Salieron hoy", len(sal))
         st.dataframe(pd.DataFrame({
-            "Nº": sal["id"], "Cliente": sal["cliente"], "Chofer": sal["chofer"].fillna("—"),
+            "Nº": sal["id"], "Cliente": sal["cliente"],
+            "Kilos": sal["id"].map(lambda i: fmt_kg(kilos_preparados(items(i)))),
+            "Chofer": sal["chofer"].fillna("Retiró el cliente"),
             "Vehículo": sal["vehiculo"].fillna("—"),
             "Salió": sal["despachado_en"].str[11:], "Estado": sal["estado"].map(ESTADOS),
         }), hide_index=True, width="stretch")
@@ -1152,7 +1334,7 @@ def pagina_despacho():
 def pagina_chofer():
     yo_id = yo()["id"]
     es_admin = "admin" in yo()["roles"]
-    filtro = "" if es_admin else " AND p.chofer_id = :c"
+    filtro = " AND COALESCE(p.modalidad, 'envio') = 'envio'" + ("" if es_admin else " AND p.chofer_id = :c")
     hoy = date.today().isoformat()
     pend = pedidos("p.estado = 'despachado'" + filtro, orden="COALESCE(p.orden_ruta, p.id), p.id", c=yo_id)
     hechos = pedidos("p.estado = 'entregado' AND substr(p.entregado_en, 1, 10) = :h" + filtro,
@@ -1234,6 +1416,8 @@ def tablero(df):
         for r in sub.itertuples():
             atrasada = r.estado not in ("entregado",) and r.fecha_entrega < hoy
             extra = ""
+            if v(getattr(r, "modalidad", None)) == "retiro":
+                extra = "<small>Retira el cliente</small><br>"
             if r.estado == "faltantes":
                 extra = "<small>Con faltantes</small><br>"
             elif r.estado == "despachado" and v(r.chofer):
@@ -1627,6 +1811,7 @@ def pagina_productos():
 # Navegación
 # ----------------------------------------------------------------------------
 def main():
+    _ITEMS.clear()
     # Revisa la estructura de la base en cada sesión nueva (también al apretar F5).
     # Así, después de una actualización, las tablas o columnas nuevas se crean sin reiniciar la app.
     if not st.session_state.get("_base_lista"):
@@ -1659,22 +1844,31 @@ def main():
     u = yo()
     es_admin = "admin" in u["roles"]
 
-    def contar(where, **p):
-        return int(q(f"SELECT COUNT(*) AS n FROM pedidos p WHERE {where}", **p)["n"].iloc[0])
+    # Todos los contadores del menú en una sola consulta
+    abiertos = q("""SELECT estado, vendedor_id, chofer_id, COALESCE(modalidad, 'envio') AS modalidad,
+                           COUNT(*) AS n FROM pedidos
+                    WHERE estado IN ('pendiente','faltantes','confirmado','preparado','despachado')
+                    GROUP BY estado, vendedor_id, chofer_id, COALESCE(modalidad, 'envio')""")
+
+    def contar(estados, **filtro):
+        sub = abiertos[abiertos["estado"].isin(estados)]
+        for col, val in filtro.items():
+            sub = sub[sub[col] == val]
+        return int(sub["n"].sum())
 
     # (clave, nombre, función, pendientes)
     paginas = []
     if tiene("vendedor"):
         paginas += [("nuevo", "Nuevo pedido", pagina_nuevo_pedido, 0),
                     ("mis", "Mis pedidos", pagina_mis_pedidos,
-                     contar("p.vendedor_id = :v AND p.estado = 'faltantes'", v=u["id"]))]
+                     contar(["faltantes"], vendedor_id=u["id"]))]
     if tiene("preparacion"):
-        paginas += [("stock", "Preparación", pagina_preparacion, contar("p.estado IN ('pendiente','confirmado')"))]
+        paginas += [("stock", "Preparación", pagina_preparacion, contar(["pendiente", "confirmado"]))]
     if tiene("despacho"):
-        paginas += [("despacho", "Despacho", pagina_despacho, contar("p.estado = 'preparado'"))]
+        paginas += [("despacho", "Despacho", pagina_despacho, contar(["preparado"]))]
     if tiene("chofer"):
-        cond = "p.estado = 'despachado'" + ("" if es_admin else " AND p.chofer_id = :c")
-        paginas += [("entregas", "Mis entregas", pagina_chofer, contar(cond, c=u["id"]))]
+        filtro_ch = {"modalidad": "envio"} if es_admin else {"modalidad": "envio", "chofer_id": u["id"]}
+        paginas += [("entregas", "Mis entregas", pagina_chofer, contar(["despachado"], **filtro_ch))]
     if es_admin:
         paginas += [("todos", "Todos los pedidos", pagina_todos, 0), ("usuarios", "Usuarios", pagina_usuarios, 0),
                     ("clientes", "Clientes", pagina_clientes, 0), ("productos", "Productos", pagina_productos, 0)]
@@ -1697,7 +1891,12 @@ def main():
 
     if "aviso" in st.session_state:
         st.success(st.session_state.pop("aviso"))
+    if "preparacion" in u["roles"] or es_admin:
+        mostrar_avisos_nuevos()
     datos[elegida][2]()
+
+    if "preparacion" in u["roles"] or es_admin:
+        vigilar_pedidos_nuevos()
 
     st.write("")
     if st.button("Cerrar sesión", type="tertiary"):
